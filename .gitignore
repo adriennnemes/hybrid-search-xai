@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+.venv/
+*.pyc
+.pytest_cache/
+
+# Local config (secrets)
+.env
+
+# Generated at runtime (papers.json is versioned on purpose as sample data)
+app/data/*.joblib
+app/data/chroma/
+logs/
+
+# Notebook checkpoints
+.ipynb_checkpoints/

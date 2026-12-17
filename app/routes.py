@@ -7,24 +7,32 @@ Why this file exists:
 - Make the backend flow easy to understand and debug.
 
 This module defines the full backend workflow:
-ingest -> reindex -> search
+ingest -> reindex -> search / ask (RAG)
 """
 
-from pathlib import Path
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 # ----------------- Request / Response Schemas --------------
 
 # These schemas define what clients can send and what the API returns.
-from .schemas import IngestRequest, ReindexRequest, SearchRequest, SearchResponse
+from .schemas import (
+    IngestRequest,
+    ReindexRequest,
+    SearchRequest,
+    SearchResponse,
+    AskRequest,
+    AskResponse,
+)
 
 # -------------------- Core Service Functions ---------------
 
 from .services.ingestion import ingest_topic
 from .services.indexing import rebuild_all, reset_indexes
 from .services.search import hybrid_search
+from .services.rag import answer_question
+from .services.llm import LLMNotConfiguredError, LLMRequestError
 from .services.embeddings import get_embedding_model_name
-from .storage.db import DEFAULT_DB_FILE
+from .storage.db import delete_papers
 
 # ------------------- Router Setup --------------------
 
@@ -82,10 +90,7 @@ def reset_everything():
     - You want to re-ingest papers from scratch
     """
     reset_indexes()
-
-    path = Path(DEFAULT_DB_FILE)
-    if path.exists():
-        path.unlink()
+    delete_papers()
 
     return {"status": "ok"}
 
@@ -119,6 +124,7 @@ def reindex(req: ReindexRequest):
     Builds or rebuilds search indexes from stored papers.
 
     Inside rebuild_all():
+    - Clear the current indexes (clean, consistent rebuild)
     - Chunk text into token-based segments
     - Compute embeddings and store them in ChromaDB
     - Build BM25 index for lexical search
@@ -155,3 +161,29 @@ def search(req: SearchRequest):
     )
 
     return {"items": items}
+
+# -------------------- RAG Endpoint --------------------
+
+@router.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest):
+    """
+    Retrieval-Augmented Generation:
+
+    - Retrieves the most relevant papers with the same hybrid search as /search
+    - Sends them as numbered sources to the configured LLM
+    - Returns the grounded answer with [n] citations + the sources used
+
+    Errors:
+    - 503 if no LLM is configured (LLM_MODEL missing)
+    - 502 if the LLM provider fails
+    """
+    try:
+        return answer_question(
+            question=req.question,
+            top_k=req.top_k,
+            alpha=req.alpha
+        )
+    except LLMNotConfiguredError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except LLMRequestError as e:
+        raise HTTPException(status_code=502, detail=str(e))

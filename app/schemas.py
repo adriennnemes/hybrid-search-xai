@@ -10,8 +10,9 @@ Think of this file as:
 - the schema that describes what the frontend sends and receives
 """
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Literal, Optional
 from pydantic import BaseModel, Field
+from .core.config import settings
 
 
 # -------------------- Ingestion request model --------------------
@@ -33,7 +34,7 @@ class IngestRequest(BaseModel):
     # - titles
     # - abstracts
     # - all metadata
-    scope: str = Field(
+    scope: Literal["titles", "abstracts", "all"] = Field(
         "abstracts",
         description="Search scope: titles | abstracts | all"
     )
@@ -88,17 +89,17 @@ class SearchRequest(BaseModel):
 
     # How many results to return
     top_k: int = Field(
-        5,
+        settings.TOP_K_DEFAULT,
         ge=1,
         le=50,
-        description="Number of results to return"
+        description="Number of results (distinct papers) to return"
     )
 
     # Hybrid weighting parameter:
     # 1.0 = fully semantic
     # 0.0 = fully lexical (BM25)
     alpha: float = Field(
-        0.7,
+        settings.ALPHA_DEFAULT,
         ge=0.0,
         le=1.0,
         description="Hybrid weighting between semantic and lexical search"
@@ -144,3 +145,64 @@ class SearchResponse(BaseModel):
 
     # List of ranked papers
     items: List[Paper]
+
+
+# -------------------- RAG (ask) request model --------------------
+
+class AskRequest(BaseModel):
+    """
+    A natural-language question answered from the indexed papers (RAG).
+    Retrieval uses the same hybrid search as /search.
+    """
+
+    question: str = Field(
+        ...,
+        min_length=1,
+        description="User question"
+    )
+
+    # Number of distinct papers passed to the LLM as context
+    top_k: int = Field(
+        settings.RAG_TOP_K,
+        ge=1,
+        le=20,
+        description="Number of source papers used as context"
+    )
+
+    # Same meaning as in SearchRequest
+    alpha: float = Field(
+        settings.RAG_ALPHA,
+        ge=0.0,
+        le=1.0,
+        description="Hybrid weighting between semantic and lexical retrieval"
+    )
+
+
+# -------------------- RAG source model --------------------
+
+class RagSource(Paper):
+    """
+    A paper used as context for the answer.
+    Same fields as Paper, plus citation info.
+    """
+
+    # Citation number used in the answer text, e.g. [1]
+    ref: int
+
+    # True if the answer actually cites this source
+    cited: bool
+
+
+# -------------------- RAG response model --------------------
+
+class AskResponse(BaseModel):
+    """
+    Generated answer + the sources it was grounded on.
+    """
+
+    answer: str
+
+    # LLM that generated the answer (None if no LLM call was needed)
+    model: Optional[str] = None
+
+    sources: List[RagSource]

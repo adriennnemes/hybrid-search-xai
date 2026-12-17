@@ -16,26 +16,28 @@ We store BM25 payload per *collection name*:
 - collection = "xai_papers_mpnet"  -> bm25__xai_papers_mpnet.joblib
 
 This keeps MiniLM and MPNet runs isolated.
+
+Consistency rule:
+- rebuild_all() always starts from a clean state (reset_indexes()), so Chroma and
+  BM25 are ALWAYS built from the same chunk set. Upserting into an old collection
+  would leave stale chunks behind when chunking parameters change.
 """
 
-from pathlib import Path
-from typing import List, Dict, Any
+from functools import lru_cache
+from typing import List, Dict, Any, Tuple
 from chromadb.config import Settings as ChromaSettings
-from ..storage.db import load_papers, DEFAULT_DB_FILE
+from rank_bm25 import BM25Okapi
+from ..storage.db import load_papers, DEFAULT_DB_FILE, DATA_DIR
 from .embeddings import chunk_text, embed_texts
 from ..core.config import settings
-import os
 import re
 import joblib
 import hashlib
 import chromadb
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
-
-# Store payload files inside app/data (same area as papers.json)
-DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # Use a collection name to separate indexes between models (MiniLM vs MPNet)
 COLLECTION_NAME = settings.CHROMA_COLLECTION
@@ -58,22 +60,21 @@ def _safe_filename(s: str) -> str:
 BM25_PATH = DATA_DIR / f"bm25__{_safe_filename(COLLECTION_NAME)}.joblib"
 
 
-def _get_chroma_client() -> chromadb.Client:
+@lru_cache(maxsize=1)
+def _get_chroma_client() -> chromadb.ClientAPI:
     """
+    One client per process (created on first use, then reused).
+
     In Docker Compose we run Chroma as a separate service (HttpClient).
-    If CHROMA_HOST is empty, fallback to a local PersistentClient.
+    If CHROMA_HOST is empty, fallback to a local PersistentClient (CHROMA_PATH).
     """
     host = (settings.CHROMA_HOST or "").strip()
-    port = int(settings.CHROMA_PORT)
-
-    # Local fallback path (only used when host is empty)
-    persist_path = os.getenv("CHROMA_PATH", str(DATA_DIR / "chroma"))
 
     if host:
-        return chromadb.HttpClient(host=host, port=port)
+        return chromadb.HttpClient(host=host, port=int(settings.CHROMA_PORT))
 
     return chromadb.PersistentClient(
-        path=persist_path,
+        path=settings.CHROMA_PATH,
         settings=ChromaSettings(anonymized_telemetry=False),
     )
 
@@ -112,6 +113,7 @@ def reset_indexes() -> Dict[str, Any]:
     if BM25_PATH.exists():
         BM25_PATH.unlink()
         deleted_bm25 = True
+    _invalidate_bm25_cache()
 
     return {
         "deleted_collection": deleted_collection,
@@ -269,6 +271,7 @@ def build_bm25_payload(chunks: List[Dict]) -> Dict[str, Any]:
         "docs": docs,
     }
     joblib.dump(payload, BM25_PATH)
+    _invalidate_bm25_cache()
     return payload
 
 
@@ -282,9 +285,44 @@ def load_bm25_payload() -> Dict[str, Any]:
     return joblib.load(BM25_PATH)
 
 
+# -------------------- In-memory BM25 cache --------------------
+# Building BM25Okapi is O(corpus), so we build it once per payload file
+# instead of on every query. The cache is keyed by the file's mtime, so it is
+# refreshed automatically if the file changes (e.g. reindex in another process).
+
+_bm25_lock = threading.Lock()
+_bm25_cache: Dict[str, Any] = {"mtime": None, "bm25": None, "payload": None}
+
+
+def _invalidate_bm25_cache() -> None:
+    with _bm25_lock:
+        _bm25_cache.update({"mtime": None, "bm25": None, "payload": None})
+
+
+def get_bm25_index() -> Tuple[BM25Okapi | None, Dict[str, Any]]:
+    """
+    Return (bm25, payload) for the current collection.
+    bm25 is None if there is no (or an empty) BM25 index yet.
+    """
+    if not BM25_PATH.exists():
+        return None, load_bm25_payload()
+
+    mtime = BM25_PATH.stat().st_mtime
+    with _bm25_lock:
+        if _bm25_cache["mtime"] != mtime:
+            payload = load_bm25_payload()
+            tokenized = payload.get("tokenized_corpus") or []
+            bm25 = BM25Okapi(tokenized) if tokenized else None
+            _bm25_cache.update({"mtime": mtime, "bm25": bm25, "payload": payload})
+            logger.info("BM25 index loaded into memory (%d chunks)", len(tokenized))
+
+        return _bm25_cache["bm25"], _bm25_cache["payload"]
+
+
 def rebuild_all(max_tokens: int = 224, overlap_tokens: int = 32) -> Dict[str, Any]:
     """
     Full rebuild:
+    - clear the CURRENT indexes (Chroma collection + BM25 payload)
     - read papers.json
     - chunk
     - push to Chroma (CURRENT collection name)
@@ -293,6 +331,9 @@ def rebuild_all(max_tokens: int = 224, overlap_tokens: int = 32) -> Dict[str, An
     This is safe to run for MPNet if you choose a different collection name.
     """
     logger.info("Starting full reindex (max_tokens=%s, overlap_tokens=%s)", max_tokens, overlap_tokens)
+
+    # Clean start, so both indexes contain exactly the same chunks
+    reset_indexes()
 
     papers = load_papers(DEFAULT_DB_FILE)
     logger.info("Loaded papers: %s", len(papers))

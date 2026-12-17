@@ -16,35 +16,48 @@ Model switching:
 Reason:
 - Chroma stores vectors created by the embedding model.
   Mixing vectors from different models in the same collection is invalid.
+
+Loading:
+- The model is loaded lazily on first use and then kept in memory (one instance).
+  Importing this module is cheap (no model download / load at import time).
 """
 
+import logging
 import numpy as np
+from functools import lru_cache
 from typing import List, Dict
 from sentence_transformers import SentenceTransformer
 from transformers import AutoTokenizer
 from app.core.config import settings
 
-# Keep defaults in ONE place (config.py), but we still document it here:
-DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+logger = logging.getLogger(__name__)
 
-# Read chosen model from centralized config.
-# settings.EMBEDDING_MODEL is already "safe" (never empty).
-MODEL_NAME = settings.EMBEDDING_MODEL or DEFAULT_MODEL
+# Single source of truth for the default is config.py
+MODEL_NAME = settings.EMBEDDING_MODEL
 
-# Load the model once at import/startup.
-# This is fast for runtime requests, but requires restart to change the model.
-_embedder = SentenceTransformer(MODEL_NAME)
 
-print(f"[Embedding] Loaded model: {MODEL_NAME}")
+@lru_cache(maxsize=1)
+def _get_embedder() -> SentenceTransformer:
+    embedder = SentenceTransformer(MODEL_NAME)
+    logger.info("Loaded embedding model: %s", MODEL_NAME)
+    return embedder
 
-# SentenceTransformer usually provides a tokenizer.
-# If not, we fall back to a standard HF tokenizer.
-_tokenizer = getattr(_embedder, "tokenizer", AutoTokenizer.from_pretrained(MODEL_NAME))
+
+@lru_cache(maxsize=1)
+def _get_tokenizer():
+    """
+    SentenceTransformer usually provides a tokenizer.
+    Only if it does not, we load the standard HF tokenizer.
+    """
+    tokenizer = getattr(_get_embedder(), "tokenizer", None)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    return tokenizer
 
 
 def get_embedding_model_name() -> str:
     """
-    Return the model name currently loaded by the backend.
+    Return the model name configured for the backend.
 
     Useful for debugging and for UI / notebooks.
     """
@@ -63,11 +76,13 @@ def embed_texts(texts: List[str]) -> np.ndarray:
     - shape: (N, dim)
     - dtype: float32
     """
+    embedder = _get_embedder()
+
     if not texts:
-        dim = _embedder.get_sentence_embedding_dimension()
+        dim = embedder.get_sentence_embedding_dimension()
         return np.zeros((0, dim), dtype=np.float32)
 
-    vecs = _embedder.encode(
+    vecs = embedder.encode(
         texts,
         show_progress_bar=False,
         convert_to_numpy=True,
@@ -85,6 +100,13 @@ def chunk_text(text: str, max_tokens: int = 224, overlap_tokens: int = 32) -> Li
     - If we cut in the middle of an important sentence,
       overlap keeps context for the next chunk.
 
+    Chunk text:
+    - Token boundaries come from the model tokenizer, but the chunk text is cut
+      from the ORIGINAL text (via character offsets). Decoding token IDs would
+      lowercase it (uncased models) and split punctuation ("post-hoc" ->
+      "post - hoc"), which breaks BM25 matching, display and RAG context.
+    - Fallback for tokenizers without offset support: decode the token IDs.
+
     Output format: list of dicts with metadata (index + token range)
     """
     text = (text or "").strip()
@@ -99,11 +121,22 @@ def chunk_text(text: str, max_tokens: int = 224, overlap_tokens: int = 32) -> Li
         raise ValueError("overlap_tokens must be smaller than max_tokens")
 
     # Ensure chunk size doesn't exceed embedding model max sequence length
-    model_limit = getattr(_embedder, "max_seq_length", None)
+    model_limit = getattr(_get_embedder(), "max_seq_length", None)
     if isinstance(model_limit, int) and model_limit > 0:
         max_tokens = min(max_tokens, model_limit - 2)
+        # Keep the overlap valid after capping
+        overlap_tokens = min(overlap_tokens, max_tokens - 1)
 
-    token_ids = _tokenizer.encode(text, add_special_tokens=False)
+    tokenizer = _get_tokenizer()
+
+    # Fast (Rust) tokenizers return character offsets for every token
+    offsets = None
+    if getattr(tokenizer, "is_fast", False):
+        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        token_ids = enc["input_ids"]
+        offsets = enc["offset_mapping"]
+    else:
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
 
     chunks: List[Dict] = []
     start = 0
@@ -111,8 +144,10 @@ def chunk_text(text: str, max_tokens: int = 224, overlap_tokens: int = 32) -> Li
 
     while start < len(token_ids):
         end = min(start + max_tokens, len(token_ids))
-        chunk_token_ids = token_ids[start:end]
-        chunk_str = _tokenizer.decode(chunk_token_ids).strip()
+        if offsets is not None:
+            chunk_str = text[offsets[start][0] : offsets[end - 1][1]].strip()
+        else:
+            chunk_str = tokenizer.decode(token_ids[start:end]).strip()
 
         chunks.append(
             {

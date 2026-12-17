@@ -1,12 +1,11 @@
-fastapi
-uvicorn
-pydantic
-requests
-joblib
-rank-bm25
-numpy
-matplotlib
-pandas
-gradio
-sentence-transformers
-chromadb
+# Runtime dependencies (versions match versions.txt)
+fastapi==0.128.0
+uvicorn==0.40.0
+pydantic==2.12.5
+requests==2.32.5
+joblib==1.5.3
+rank-bm25==0.2.2
+numpy==2.4.1
+gradio==6.3.0
+sentence-transformers==5.2.0
+chromadb==1.4.0

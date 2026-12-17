@@ -36,7 +36,8 @@ app = FastAPI(
         "Typical workflow:\n"
         "1) POST /ingest   -> download metadata (title, abstract, authors, links)\n"
         "2) POST /reindex  -> build search indexes (ChromaDB + BM25)\n"
-        "3) POST /search   -> query the collection\n\n"
+        "3) POST /search   -> query the collection\n"
+        "4) POST /ask      -> answer a question from the papers (RAG, needs an LLM in .env)\n\n"
         "UI is available under /ui."
     ),
 )

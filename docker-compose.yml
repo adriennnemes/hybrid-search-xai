@@ -1,25 +1,35 @@
 services:
   chromadb:
-    image: chromadb/chroma:latest
+    # Pinned to the same version as the Python client (chromadb==1.4.0 in requirements.txt)
+    image: chromadb/chroma:1.4.0
     ports:
       - "8001:8000"
     volumes:
-      - chroma_data:/chroma/chroma
+      # Chroma 1.x stores its data under /data
+      - chroma_data:/data
 
   app:
     build: .
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      # Optional: copy .env.example to .env to override defaults
+      - path: .env
+        required: false
     environment:
       - CHROMA_HOST=chromadb
-      - CHROMA_PORT=8000     
+      - CHROMA_PORT=8000
+      # Hugging Face model cache (kept in the hf_cache volume below)
+      - HF_HOME=/root/.cache/huggingface
     depends_on:
       - chromadb
     volumes:
+      # papers.json + BM25 payloads (settings.DATA_DIR)
       - ./app/data:/app/app/data
       - ./logs:/app/logs
+      # Embedding models are downloaded once and survive container restarts
+      - hf_cache:/root/.cache/huggingface
 
 volumes:
   chroma_data:
+  hf_cache:

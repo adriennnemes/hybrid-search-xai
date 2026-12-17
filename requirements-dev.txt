@@ -1,0 +1,5 @@
+# Development: tests + evaluation notebook
+-r requirements.txt
+pytest
+pandas==2.3.3
+jupyter
